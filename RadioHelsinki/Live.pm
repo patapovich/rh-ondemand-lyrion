@@ -91,8 +91,14 @@ my $metacache = Slim::Utils::Cache->new( 'radiohelsinki', 1, 1 );
 #   prog => _parseCurrentProgram() result | undef }
 my $live = { at => 0 };
 
-my $fetching = 0;
+my $fetching = 0;    # epoch of the in-flight fetch, 0 when idle
 my %lastPush;        # client id -> signature of the last pushed state
+
+# An async fetch whose callbacks never fire (it happens: the feed's origin
+# drops connections in bursts at song boundaries) would otherwise leave
+# $fetching set forever and dead-lock the whole loop. Older than this =
+# presumed lost.
+use constant FETCH_LOST => 30;
 
 # "Song (feat. X)" / "[Radio Version]" etc. hurt iTunes search precision.
 my $noise = qr{\s*[\(\[][^)\]]*(?:feat\.|version|edit|remaster|mix)[^)\]]*[\)\]]\s*}i;
@@ -137,9 +143,15 @@ sub provider {
 
 	return _defaultMeta() unless $client && ( $client->isPlaying || $client->isPaused );
 
-	# (Re)start the loop when there is no fresh state and nothing in
-	# flight — first play, resume after pause, or a died timer.
-	if ( !$fetching && time() - $live->{at} > _pollInterval() + 1 ) {
+	# (Re)start the loop when there is no fresh state and nothing genuinely
+	# in flight — first play, resume after pause, a died timer, or a fetch
+	# whose callbacks were lost.
+	my $busy = $fetching && time() - $fetching < FETCH_LOST;
+
+	if ( !$busy && time() - $live->{at} > _pollInterval() + 1 ) {
+		$log->error('live poll loop restarted after a silent stall')
+			if $fetching;
+
 		Slim::Utils::Timers::killTimers( $client, \&fetchLive );
 		fetchLive( $client, $url );
 	}
@@ -239,9 +251,12 @@ sub fetchLive {
 	# Stop condition: the client has moved off the live stream (or stopped).
 	# Resume re-seeds through the provider.
 	my $playing = Slim::Player::Playlist::url($client) || '';
-	return unless $playing =~ $liveRE && ( $client->isPlaying || $client->isPaused );
+	unless ( $playing =~ $liveRE && ( $client->isPlaying || $client->isPaused ) ) {
+		$fetching = 0;
+		return;
+	}
 
-	$fetching = 1;
+	$fetching = time();
 
 	Slim::Networking::SimpleAsyncHTTP->new(
 		\&_gotFeed,
@@ -279,22 +294,27 @@ sub _gotFeed {
 	my $http   = shift;
 	my $client = $http->params('client');
 
-	my $doc = eval { from_json( $http->content ) };
+	# The whole body is fenced: a die anywhere here would skip _rearm and
+	# kill the loop for good.
+	eval {
+		my $doc = eval { from_json( $http->content ) };
 
-	if ( ref $doc eq 'HASH' ) {
-		$live = {
-			at   => time(),
-			song => _pickSong($doc),
-			prog => Plugins::RadioHelsinki::API::_parseCurrentProgram($doc) || $live->{prog},
-		};
+		if ( ref $doc eq 'HASH' ) {
+			$live = {
+				at   => time(),
+				song => _pickSong($doc),
+				prog => Plugins::RadioHelsinki::API::_parseCurrentProgram($doc) || $live->{prog},
+			};
 
-		if ( my $song = $live->{song} ) {
-			_lookupSong( $client, $song );
+			if ( my $song = $live->{song} ) {
+				_lookupSong( $client, $song );
+			}
+
+			_push($client);
 		}
-
-		_push($client);
-	}
-	# Unparseable body: same boundary-burst story as _feedError.
+		# Unparseable body: same boundary-burst story as _feedError.
+	};
+	$log->error("live feed processing failed: $@") if $@;
 
 	_rearm( $client, $http->params('url') );
 }
@@ -386,7 +406,7 @@ sub _lookupSong {
 			if ( $live->{song} && $live->{song}->{start} == $song->{start} ) {
 				$live->{song}->{album} ||= $hit->{album};
 				$live->{song}->{cover} = $hit->{art} if $hit->{art};
-				_push($client);
+				eval { _push($client) };
 			}
 		},
 		sub {

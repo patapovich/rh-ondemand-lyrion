@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.4.1 — 2026-07-19
+
+- The live stream's now-playing could freeze for good when one feed request's
+  callbacks were lost (the feed's origin drops connections in bursts at song
+  boundaries): the in-flight flag never cleared and blocked every restart of
+  the poll loop. A lost fetch now times out after 30 s and the loop re-seeds
+  itself; feed processing is additionally fenced so no error can kill the
+  loop silently again.
+
 ## 1.4.0 — 2026-07-19
 
 - Live-stream now-playing is handled by the plugin itself: while the stream
