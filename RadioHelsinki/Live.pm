@@ -52,6 +52,7 @@ use Slim::Utils::Log;
 use Slim::Utils::Prefs;
 use Slim::Utils::Timers;
 use Time::HiRes ();
+use Unicode::Normalize ();
 
 use Plugins::RadioHelsinki::API;
 
@@ -68,9 +69,11 @@ use constant FEED_TIMEOUT => 6;
 # already read ~7 s when its first note came out of the speakers.
 use constant LISTEN_DELAY_DEFAULT => 7;
 
-use constant ITUNES         => 'https://itunes.apple.com/search';
-use constant ITUNES_TTL     => '90 days';
-use constant ITUNES_NEG_TTL => 6 * 3600;
+use constant ITUNES   => 'https://itunes.apple.com/search';
+use constant DEEZER   => 'https://api.deezer.com/search';
+use constant SONG_TTL => '90 days';    # a found album + cover
+use constant MISS_TTL => 6 * 3600;     # every source answered, none had the song
+use constant FAIL_TTL => 15 * 60;      # a source failed (throttled: iTunes allows ~20 searches a minute per address)
 
 # The station's Cloudflare intermittently bot-blocks non-browser agents on
 # wp-content; the website's own headers have a two-day clean record here.
@@ -91,6 +94,7 @@ my $metacache = Slim::Utils::Cache->new( 'radiohelsinki', 1, 1 );
 #   prog => _parseCurrentProgram() result | undef }
 my $live = { at => 0 };
 
+my $held;           # a new song's state while its cover is looked up (see _gotFeed)
 my $fetching = 0;    # epoch of the in-flight fetch, 0 when idle
 my %lastPush;        # client id -> signature of the last pushed state
 
@@ -300,17 +304,28 @@ sub _gotFeed {
 		my $doc = eval { from_json( $http->content ) };
 
 		if ( ref $doc eq 'HASH' ) {
-			$live = {
+			my $next = {
 				at   => time(),
 				song => _pickSong($doc),
 				prog => Plugins::RadioHelsinki::API::_parseCurrentProgram($doc) || $live->{prog},
 			};
 
-			if ( my $song = $live->{song} ) {
-				_lookupSong( $client, $song );
-			}
+			_lookupSong( $client, $next->{song} ) if $next->{song};
 
-			_push($client);
+			# A new song whose cover search is under way waits for its answer
+			# (typically under a second; the search commits and repaints it).
+			# Shown at once, it would go up with the programme cover and swap
+			# to the album cover a moment later: two transitions on a cover
+			# display. Held for one poll at most.
+			if ( _awaitingCover( $next->{song} ) && !_sameSong( $live->{song}, $next->{song} ) ) {
+				$held = $next;
+				$live->{at} = time();    # the loop is alive: no provider restart
+			}
+			else {
+				$held = undef;
+				$live = $next;
+				_push($client);
+			}
 		}
 		# Unparseable body: same boundary-burst story as _feedError.
 	};
@@ -353,7 +368,7 @@ sub _pickSong {
 	};
 
 	# Album + artwork from an earlier lookup of the same song, if any.
-	if ( my $hit = $metacache->get( _itunesKey($song) ) ) {
+	if ( my $hit = $metacache->get( _songKey($song) ) ) {
 		$song->{album} ||= $hit->{album} || '';
 		$song->{cover} = $hit->{art} if $hit->{art};
 	}
@@ -365,56 +380,336 @@ sub _pickSong {
 # Cover art
 # ---------------------------------------------------------------------------
 
-sub _itunesKey { 'itunes_' . lc( $_[0]->{artist} || '' ) . '|' . lc( $_[0]->{title} ) }
+# Slim::Utils::DbCache MD5s every key, and Digest::MD5 dies on characters
+# above U+00FF ("Wide character in subroutine entry"): a single Japanese or
+# Cyrillic song title used to kill feed processing on every poll for the
+# whole length of the song. Keys go in as UTF-8 bytes, whether or not the
+# string arrived flagged as characters.
+sub _cacheKey {
+	my $key = shift;
+	utf8::encode($key);
+	return $key;
+}
 
-# One iTunes search per (artist, title) gives both the album name and the
-# cover (artworkUrl100, rescaled to 600x600 — standard mzstatic trick).
-# Results, including misses, live in the persistent cache.
+# song2_: the older itunes_ entries were written before the artist check
+# below and may name the wrong song, so they are left to expire.
+sub _songKey { _cacheKey( 'song2_' . lc( $_[0]->{artist} || '' ) . '|' . lc( $_[0]->{title} ) ) }
+
+# Letters and digits only, lowercased, accents dropped, '&' read as 'and':
+# "The War On Drugs" = "The War on Drugs", "Nilufer" = "Nilüfer".
+sub _norm {
+	my $s = Unicode::Normalize::NFD( lc( shift // '' ) );
+	$s =~ s/\p{Mn}//g;
+	$s =~ s/&/and/g;
+	$s =~ s/[^\p{L}\p{N}]+//g;
+	return $s;
+}
+
+# The first credited name: "X feat. Y", "X & Y", "X, Y", "X x Y" -> "X".
+sub _firstCredit {
+	my $s = shift // '';
+	$s =~ s/\s*(?:,|&|\+|\/|\bfeat\b\.?|\bft\b\.?|\bfeaturing\b|\bwith\b|\bx\b|\band\b|\bja\b).*//i;
+	return $s;
+}
+
+sub _primaryArtist { _norm( _firstCredit(shift) ) }
+
+# Either string contains the other (titles: "Kunnon suomalainen" is in
+# "Kunnon suomalainen - Okie from Muskogee"). Very short strings must match
+# exactly, or "A" would be found in everything.
+sub _overlaps {
+	my ( $x, $y ) = @_;
+
+	return 0 unless length $x && length $y;
+	return $x eq $y if length $x < 3 || length $y < 3;
+	return index( $x, $y ) >= 0 || index( $y, $x ) >= 0;
+}
+
+# Name words as a set, joiners dropped: "BROWN JAMES" (archive style,
+# surname first) = "James Brown", "BRAGG BILLY & WILCO" = "Billy Bragg & Wilco".
+sub _nameWords {
+	my $s = Unicode::Normalize::NFD( lc( shift // '' ) );
+	$s =~ s/\p{Mn}//g;
+	my %w = map { $_ => 1 } grep { length && !/^(?:and|ja|feat|ft|featuring|with|the)$/ } split /[^\p{L}\p{N}]+/, $s;
+	return \%w;
+}
+
+# Every word of $part is in $whole.
+sub _wordsIn {
+	my ( $part, $whole ) = @_;
+	return !grep { !$whole->{$_} } keys %$part;
+}
+
+sub _sameArtist {
+	my ( $ours, $theirs ) = @_;
+
+	my ( $no, $nt ) = ( _norm($ours), _norm($theirs) );
+	return 0 unless length $no && length $nt;
+	return 1 if $no eq $nt;
+
+	# Same first credit: "Mura Masa feat. Bonzai" = "Mura Masa",
+	# "Anki" = "Anki & Cumulus".
+	my ( $po, $pt ) = ( _primaryArtist($ours), _primaryArtist($theirs) );
+	return 1 if length $po && length $pt && ( $po eq $pt || $po eq $nt || $no eq $pt );
+
+	# Same words in another order, or one credit inside the other. Two words
+	# at least: "James" is not "James Blake". (Plain substrings were looser
+	# still: "Sia" is inside "Asian Dub Foundation".)
+	my ( $o, $t ) = ( _nameWords($ours), _nameWords($theirs) );
+
+	return ( keys %$o >= 2 && _wordsIn( $o, $t ) ) || ( keys %$t >= 2 && _wordsIn( $t, $o ) );
+}
+
+# Edit distance, for near-identical titles ("Thing To Do" / "Things to Do").
+sub _distance {
+	my ( $x, $y ) = @_;
+
+	my @prev = 0 .. length $y;
+	for my $i ( 1 .. length $x ) {
+		my @cur = ($i);
+		for my $j ( 1 .. length $y ) {
+			my $cost = substr( $x, $i - 1, 1 ) eq substr( $y, $j - 1, 1 ) ? 0 : 1;
+			my $best = $prev[$j] + 1;
+			$best = $cur[ $j - 1 ] + 1      if $cur[ $j - 1 ] + 1 < $best;
+			$best = $prev[ $j - 1 ] + $cost if $prev[ $j - 1 ] + $cost < $best;
+			push @cur, $best;
+		}
+		@prev = @cur;
+	}
+
+	return $prev[-1];
+}
+
+# One typo allowed from 6 letters, two from 12. Only ever applied to results
+# whose artist already matched.
+sub _nearTitle {
+	my ( $x, $y ) = @_;
+
+	my $len = length $x < length $y ? length $x : length $y;
+	return 0 if $len < 6 || abs( length($x) - length($y) ) > 2;
+
+	return _distance( $x, $y ) <= ( $len >= 12 ? 2 : 1 );
+}
+
+# iTunes ranks by popularity, not by who sings: a little-known artist's song
+# comes back as some hit with a similar title ("Oliver Bentley - Lonely Life"
+# as Alec Benjamin's "Let Me Down Slowly"), and that hit's album and cover
+# were shown as ours. A result counts only when the artist matches and the
+# song is the one logged, either as the track or inside the release name
+# (a double single "Lonely Life / Come Take Me Home" lists the other side).
+sub _bestResult {
+	my ( $song, $results ) = @_;
+
+	my $title = $song->{title};
+	$title =~ s/$noise/ /g;
+	$title = _norm($title);
+
+	return undef unless length $title;
+
+	my ( $near, $onRelease );
+
+	for my $r ( grep { ref $_ eq 'HASH' } @{ $results || [] } ) {
+		next unless _sameArtist( $song->{artist}, $r->{artistName} );
+
+		my $track = $r->{trackName} // '';
+		$track =~ s/$noise/ /g;
+		$track = _norm($track);
+
+		return $r if _overlaps( $track, $title );
+
+		$near      ||= $r if _nearTitle( $track, $title );
+		$onRelease ||= $r if _overlaps( _norm( $r->{collectionName} ), $title );
+	}
+
+	return $near || $onRelease;
+}
+
+# Guests only narrow the search: the store wants every word of the query in
+# the result ("The Flaming Lips Feat. MGMT Worm Mountain" finds nothing).
+sub _queryArtist {
+	my $artist = shift // '';
+	$artist =~ s/\s+(?:feat\.?|ft\.?|featuring)\s.*$//i;
+	return _queryText($artist);
+}
+
+# Symbols the store's search chokes on ("brand new chanel$" finds nothing).
+sub _queryText {
+	my $text = shift // '';
+	$text =~ s/[^\p{L}\p{N}\s'\x{2019}&.,:\-]+/ /g;
+	$text =~ s/\s+/ /g;
+	$text =~ s/^ | $//g;
+	return $text;
+}
+
+# Search terms in the order tried: the whole credit, then the first credited
+# name alone when there is more than one (a classical credit listing composer,
+# soloists, conductor and orchestra never matches as a whole).
+sub _searchTerms {
+	my $song = shift;
+
+	my $title = $song->{title};
+	$title =~ s/$noise/ /g;
+	$title = _queryText($title);
+
+	my $artist = _queryArtist( $song->{artist} );
+	my $first  = _queryText( _firstCredit($artist) );
+
+	my @terms = ("$artist $title");
+	push @terms, "$first $title" if length $first && lc $first ne lc $artist;
+
+	return @terms;
+}
+
+# Where covers come from, tried in order: the iTunes FI store (whole credit,
+# then the first name alone), then Deezer. Measured on 240 songs from the
+# station's own tracklists: iTunes FI finds 82 %, Deezer finds a quarter of
+# the rest; its plain search beats its artist:/track: fields by far.
+# Results come back in one shape for _bestResult; covers at 600 px from both
+# CDNs (both serve any size up to the original).
+my %sources = (
+	itunes => {
+		url => sub {
+			ITUNES . '?term=' . uri_escape_utf8(shift) . '&entity=song&limit=10&country=FI';
+		},
+		results => sub {
+			my $doc = shift;
+			return [] unless ref $doc->{results} eq 'ARRAY';
+			return [ map {
+				my $art = $_->{artworkUrl100} || '';
+				$art =~ s/100x100bb/600x600bb/;
+				{
+					artistName     => $_->{artistName},
+					trackName      => $_->{trackName},
+					collectionName => $_->{collectionName},
+					art            => $art,
+				};
+			} grep { ref $_ eq 'HASH' } @{ $doc->{results} } ];
+		},
+	},
+	deezer => {
+		url => sub {
+			DEEZER . '?q=' . uri_escape_utf8(shift) . '&limit=10';
+		},
+		results => sub {
+			my $doc = shift;
+			die "deezer: quota or error\n" if $doc->{error};    # sent with HTTP 200
+			return [] unless ref $doc->{data} eq 'ARRAY';
+			return [ map {
+				my $album = ref $_->{album}  eq 'HASH' ? $_->{album}  : {};
+				my $by    = ref $_->{artist} eq 'HASH' ? $_->{artist} : {};
+				my $art   = $album->{cover_xl} || '';
+				$art =~ s{/1000x1000-}{/600x600-};
+				{
+					artistName     => $by->{name},
+					trackName      => $_->{title},
+					collectionName => $album->{title},
+					art            => $art,
+				};
+			} grep { ref $_ eq 'HASH' } @{ $doc->{data} } ];
+		},
+	},
+);
+
+sub _searchSteps {
+	my $song  = shift;
+	my @terms = _searchTerms($song);
+	return ( ( map { [ itunes => $_ ] } @terms ), [ deezer => $terms[0] ] );
+}
+
+my %lookups;    # song key -> epoch its search started
+
+# One search chain per (artist, title) gives both the album name and the
+# cover. Results, including misses, live in the persistent cache.
 sub _lookupSong {
 	my ( $client, $song ) = @_;
 
 	return unless length( $song->{artist} || '' );
-	return if $song->{cover} || $metacache->get( _itunesKey($song) );
+	return if $song->{cover};
 
-	my $clean = $song->{title};
-	$clean =~ s/$noise/ /g;
+	my $key = _songKey($song);
 
-	my $query = ITUNES . '?term=' . uri_escape_utf8("$song->{artist} $clean")
-		. '&entity=song&limit=1&country=FI';
+	# The feed is polled every few seconds: one search per song at a time
+	# (a search whose callbacks never came back counts as lost, see FETCH_LOST).
+	return if ( $lookups{$key} || 0 ) > Time::HiRes::time() - FETCH_LOST;
+	return if $metacache->get($key);
+
+	$lookups{$key} = Time::HiRes::time();
+	_search( $client, $song, $key, [ _searchSteps($song) ], 0 );
+}
+
+sub _sameSong {
+	my ( $x, $y ) = @_;
+	return $x && $y && $x->{start} == $y->{start};
+}
+
+# A song without a cover whose search started less than one poll ago.
+sub _awaitingCover {
+	my $song = shift;
+
+	return 0 unless $song && !$song->{cover};
+
+	my $started = $lookups{ _songKey($song) } or return 0;
+	return Time::HiRes::time() - $started < _pollInterval();
+}
+
+sub _search {
+	my ( $client, $song, $key, $steps, $failed ) = @_;
+
+	my ( $source, $term ) = @{ shift @$steps };
+	my $src = $sources{$source};
+
+	my $next = sub {
+		my ( $r, $failedNow ) = @_;
+
+		$failed ||= $failedNow;
+		return _search( $client, $song, $key, $steps, $failed ) if !$r && @$steps;
+
+		delete $lookups{$key};
+
+		my $hit = { album => '', art => '' };
+		if ($r) {
+			$hit->{album} = $r->{collectionName} || '';
+			$hit->{art}   = $r->{art}            || '';
+		}
+
+		# A failure anywhere in the chain may have hidden the song: retry
+		# sooner than a clean miss, but never on every poll.
+		my $ttl = ( $hit->{album} || $hit->{art} ) ? SONG_TTL : $failed ? FAIL_TTL : MISS_TTL;
+		$metacache->set( $key, $hit, $ttl );
+
+		# The song held back for this answer goes on air now.
+		if ( $held && _sameSong( $held->{song}, $song ) ) {
+			$live = $held;
+			$held = undef;
+		}
+
+		# Still the same song on air? Enrich it and repaint.
+		if ( _sameSong( $live->{song}, $song ) ) {
+			$live->{song}->{album} ||= $hit->{album};
+			$live->{song}->{cover} = $hit->{art} if $hit->{art};
+			eval { _push($client) };
+		}
+	};
 
 	Slim::Networking::SimpleAsyncHTTP->new(
 		sub {
 			my $http = shift;
 
-			my $doc = eval { from_json( $http->content ) };
-			my ($r) = @{ ref $doc eq 'HASH' && ref $doc->{results} eq 'ARRAY' ? $doc->{results} : [] };
-
-			my $hit = { album => '', art => '' };
-
-			if ( ref $r eq 'HASH' ) {
-				$hit->{album} = $r->{collectionName} || '';
-				if ( my $art = $r->{artworkUrl100} ) {
-					$art =~ s/100x100bb/600x600bb/;
-					$hit->{art} = $art;
-				}
+			my $results = eval { $src->{results}->( from_json( $http->content ) ) };
+			if ( !$results ) {
+				main::DEBUGLOG && $log->is_debug && $log->debug("$source answer unusable: $@");
+				return $next->( undef, 1 );
 			}
 
-			$metacache->set( _itunesKey($song),
-				$hit, ( $hit->{album} || $hit->{art} ) ? ITUNES_TTL : ITUNES_NEG_TTL );
-
-			# Still the same song on air? Enrich it and repaint.
-			if ( $live->{song} && $live->{song}->{start} == $song->{start} ) {
-				$live->{song}->{album} ||= $hit->{album};
-				$live->{song}->{cover} = $hit->{art} if $hit->{art};
-				eval { _push($client) };
-			}
+			$next->( _bestResult( $song, $results ) );
 		},
 		sub {
 			my $http = shift;
-			main::DEBUGLOG && $log->is_debug && $log->debug( 'itunes error: ' . ( $http->error || '?' ) );
+			main::DEBUGLOG && $log->is_debug && $log->debug( "$source error: " . ( $http->error || '?' ) );
+			$next->( undef, 1 );
 		},
 		{ timeout => FEED_TIMEOUT, cache => 0 },
-	)->get( $query, 'User-Agent' => BROWSER_UA );
+	)->get( $src->{url}->($term), 'User-Agent' => BROWSER_UA );
 }
 
 # Programme cover from the programme directory, upgraded to the full-size
@@ -429,7 +724,9 @@ sub _progImage {
 	my $prog = Plugins::RadioHelsinki::API::programById($progid) or return undef;
 	my $img  = $prog->{img} or return undef;
 
-	if ( my $best = $metacache->get( "fullres_$img" ) ) {
+	my $key = _cacheKey("fullres_$img");
+
+	if ( my $best = $metacache->get($key) ) {
 		return $best;
 	}
 
@@ -438,12 +735,12 @@ sub _progImage {
 
 		# Serve the sized rendition until the check answers; the next repaint
 		# picks the upgrade up from the cache.
-		$metacache->set( "fullres_$img", $img, '30 days' );
+		$metacache->set( $key, $img, '30 days' );
 
 		Slim::Networking::SimpleAsyncHTTP->new(
 			sub {
 				my $http = shift;
-				$metacache->set( "fullres_$img", $candidate, '30 days' )
+				$metacache->set( $key, $candidate, '30 days' )
 					if ( $http->code || 0 ) =~ /^20[06]$/;
 			},
 			sub {},
@@ -453,7 +750,7 @@ sub _progImage {
 		return $img;
 	}
 
-	$metacache->set( "fullres_$img", $img, '30 days' );
+	$metacache->set( $key, $img, '30 days' );
 	return $img;
 }
 

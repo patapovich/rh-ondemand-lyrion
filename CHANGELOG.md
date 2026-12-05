@@ -1,5 +1,34 @@
 # Changelog
 
+## 1.4.2 — 2026-12-05
+
+- A song title with characters beyond Latin-1 (Japanese, Cyrillic, …) froze
+  the live stream's now-playing for the whole song: the cache key could not
+  be hashed ("Wide character in subroutine entry"), so every feed poll
+  failed. Keys are now hashed as UTF-8.
+- Wrong covers: the first iTunes result was taken without checking it, so a
+  little-known artist's song could show some popular hit's album and cover
+  (Oliver Bentley's "Lonely Life" as Alec Benjamin's "Let Me Down Slowly").
+  A result now counts only when the artist matches and the song is the one
+  logged (as the track, or inside the release name of a double single).
+  Covers looked up before this version are looked up again.
+- More songs get a cover, measured on 240 songs from the station's own
+  tracklists (82 % → 88 %, no wrong covers among them):
+  - names written surname first ("BROWN JAMES", "BRAGG BILLY & WILCO") and
+    near-identical titles ("Thing To Do" / "Things to Do") match;
+  - featured guests and symbols are left out of the search ("The Flaming
+    Lips Feat. MGMT", "brand new chanel$" found nothing before);
+  - a long credit (composer, soloists, conductor, orchestra) is retried with
+    the first name alone;
+  - Deezer is asked when the iTunes FI store has nothing.
+- A failed cover search (iTunes allows ~20 searches a minute per address) is
+  retried after 15 minutes instead of on every 4-second feed poll, and only
+  one search per song runs at a time.
+- A new song waits for its cover search (typically under a second, one feed
+  poll at most) before it goes on air, so a cover display changes once,
+  straight to the album cover, instead of showing the programme cover for a
+  moment first.
+
 ## 1.4.1 — 2026-07-19
 
 - The live stream's now-playing could freeze for good when one feed request's

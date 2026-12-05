@@ -35,7 +35,7 @@ Radio Helsinki
   can all be favourited; a favourited program stays live as episodes appear.
 - **Live stream.** While `stream.radiohelsinki.fi` plays, the plugin polls the
   station's own song log and shows the current song with album cover (iTunes,
-  programme cover as fallback), the programme with its slot description and
+  then Deezer; programme cover as fallback), the programme with its slot description and
   hosts between songs, and progress bars synced to what you *hear*, not to the
   transmitter. "Nyt soi" in the song-info view links to the programme's
   archive menu and lists what's coming up next.
@@ -120,9 +120,13 @@ player. Measured behaviours the code leans on: the feed publishes a song
 Cloudflare serves stale copies, and its origin 502s in short bursts exactly
 at song boundaries (failures keep the last state and keep polling).
 
-One iTunes search per song yields both the album name and a 600×600 cover,
-cached persistently; the programme's cover (upgraded to the full-resolution
-original when one exists) is the fallback. Progress bars are shifted by the
+One search per song yields both the album name and a 600×600 cover, cached
+persistently: the iTunes FI store first (whole credit, then the first credited
+name alone), Deezer when iTunes has nothing. A result is used only when its
+artist matches and it is the song logged, so a cover is either right or
+absent. On 240 songs from the station's own tracklists this finds 88 %. The
+programme's cover (upgraded to the full-resolution original when one exists)
+is the fallback. Progress bars are shifted by the
 listening delay so they track the ears: the audio you hear runs seconds
 behind the air signal, and an air-synced bar would already read ~7 s when a
 song's first note leaves the speakers.
